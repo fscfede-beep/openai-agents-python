@@ -22,14 +22,15 @@ class ModalCloudBucketMountConfig:
     credentials: dict[str, str] | None = None
     secret_name: str | None = None
     secret_environment_name: str | None = None
-    oidc_auth_role_arn: str | None = None
     read_only: bool = True
+    oidc_auth_role_arn: str | None = None
 
 
 class ModalCloudBucketMountStrategy(MountStrategyBase):
     type: Literal["modal_cloud_bucket"] = "modal_cloud_bucket"
     secret_name: str | None = None
     secret_environment_name: str | None = None
+    oidc_auth_role_arn: str | None = None
 
     def validate_mount(self, mount: Mount) -> None:
         _ = self._build_modal_cloud_bucket_mount_config(mount)
@@ -119,14 +120,13 @@ class ModalCloudBucketMountStrategy(MountStrategyBase):
                 context={"mount_type": mount.type},
             )
 
-        if self.oidc_auth_role_arn is not None and not self.oidc_auth_role_arn:
+        if self.oidc_auth_role_arn == "":
             raise MountConfigError(
                 message="modal cloud bucket oidc_auth_role_arn must be a non-empty string",
                 context={"mount_type": mount.type},
             )
         if self.oidc_auth_role_arn is not None and (
-            self.secret_name is not None
-            or self.secret_environment_name is not None
+            self.secret_name is not None or self.secret_environment_name is not None
         ):
             raise MountConfigError(
                 message=(
