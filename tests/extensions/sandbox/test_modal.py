@@ -382,12 +382,14 @@ def _load_modal_module(
             bucket_endpoint_url: str | None = None,
             key_prefix: str | None = None,
             secret: _FakeSecret | None = None,
+            oidc_auth_role_arn: str | None = None,
             read_only: bool = True,
         ) -> None:
             self.bucket_name = bucket_name
             self.bucket_endpoint_url = bucket_endpoint_url
             self.key_prefix = key_prefix
             self.secret = secret
+            self.oidc_auth_role_arn = oidc_auth_role_arn
             self.read_only = read_only
 
     class _FakeConfig:
@@ -809,6 +811,108 @@ async def test_modal_sandbox_create_passes_modal_cloud_bucket_mounts(
     assert mount.read_only is False
 
 
+def test_modal_cloud_bucket_mount_strategy_builds_r2_config_with_oidc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    modal_module, _create_calls, _registry_tags = _load_modal_module(monkeypatch)
+    strategy = modal_module.ModalCloudBucketMountStrategy(
+        oidc_auth_role_arn="arn:aws:iam::123456789012:role/modal-r2-reader"
+    )
+    mount = R2Mount(
+        bucket="bucket",
+        account_id="abc123accountid",
+        mount_strategy=strategy,
+    )
+
+    config = strategy._build_modal_cloud_bucket_mount_config(mount)  # noqa: SLF001
+
+    assert config.credentials is None
+    assert config.oidc_auth_role_arn == "arn:aws:iam::123456789012:role/modal-r2-reader"
+
+
+def test_modal_cloud_bucket_mount_strategy_builds_s3_config_with_oidc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    modal_module, _create_calls, _registry_tags = _load_modal_module(monkeypatch)
+    strategy = modal_module.ModalCloudBucketMountStrategy(
+        oidc_auth_role_arn="arn:aws:iam::123456789012:role/modal-s3-reader"
+    )
+    mount = S3Mount(
+        bucket="bucket",
+        mount_strategy=strategy,
+        read_only=False,
+    )
+
+    config = strategy._build_modal_cloud_bucket_mount_config(mount)  # noqa: SLF001
+
+    assert config.credentials is None
+    assert config.secret_name is None
+    assert config.secret_environment_name is None
+    assert config.oidc_auth_role_arn == "arn:aws:iam::123456789012:role/modal-s3-reader"
+    assert config.read_only is False
+
+
+def test_modal_cloud_bucket_mount_strategy_rejects_oidc_with_inline_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    modal_module, _create_calls, _registry_tags = _load_modal_module(monkeypatch)
+    strategy = modal_module.ModalCloudBucketMountStrategy(
+        oidc_auth_role_arn="arn:aws:iam::123456789012:role/modal-s3-reader"
+    )
+    with pytest.raises(
+        MountConfigError,
+        match="do not support both inline credentials and oidc_auth_role_arn",
+    ):
+        S3Mount(
+            bucket="bucket",
+            access_key_id="access-key",
+            secret_access_key="secret-key",
+            mount_strategy=strategy,
+        )
+
+
+def test_modal_cloud_bucket_mount_strategy_rejects_oidc_with_secret(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    modal_module, _create_calls, _registry_tags = _load_modal_module(monkeypatch)
+    strategy = modal_module.ModalCloudBucketMountStrategy(
+        oidc_auth_role_arn="arn:aws:iam::123456789012:role/modal-s3-reader",
+        secret_name="named-modal-secret",
+    )
+    with pytest.raises(
+        MountConfigError,
+        match="do not support combining oidc_auth_role_arn with secret-based authentication",
+    ):
+        S3Mount(bucket="bucket", mount_strategy=strategy)
+
+
+@pytest.mark.asyncio
+async def test_modal_sandbox_create_passes_oidc_role_for_cloud_bucket_mount(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    modal_module, create_calls, _registry_tags = _load_modal_module(monkeypatch)
+
+    client = modal_module.ModalSandboxClient()
+    await client.create(
+        manifest=Manifest(
+            entries={
+                "remote": S3Mount(
+                    bucket="bucket",
+                    mount_strategy=modal_module.ModalCloudBucketMountStrategy(
+                        oidc_auth_role_arn="arn:aws:iam::123456789012:role/modal-s3-reader"
+                    ),
+                )
+            }
+        ),
+        options=modal_module.ModalSandboxClientOptions(app_name="sandbox-tests"),
+    )
+
+    volumes = create_calls[0]["volumes"]
+    mount = volumes["/workspace/remote"]
+    assert mount.secret is None
+    assert mount.oidc_auth_role_arn == "arn:aws:iam::123456789012:role/modal-s3-reader"
+
+
 @pytest.mark.asyncio
 async def test_modal_sandbox_create_passes_named_modal_secret_for_cloud_bucket_mount(
     monkeypatch: pytest.MonkeyPatch,
@@ -955,6 +1059,34 @@ def test_modal_cloud_bucket_mount_strategy_round_trips_secret_env_name(
     assert isinstance(mount.mount_strategy, modal_module.ModalCloudBucketMountStrategy)
     assert mount.mount_strategy.secret_name == "named-modal-secret"
     assert mount.mount_strategy.secret_environment_name == "staging"
+
+
+def test_modal_cloud_bucket_mount_strategy_round_trips_oidc_role(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    modal_module, _create_calls, _registry_tags = _load_modal_module(monkeypatch)
+
+    manifest = Manifest.model_validate(
+        {
+            "entries": {
+                "remote": {
+                    "type": "s3_mount",
+                    "bucket": "bucket",
+                    "mount_strategy": {
+                        "type": "modal_cloud_bucket",
+                        "oidc_auth_role_arn": "arn:aws:iam::123456789012:role/modal-s3-reader",
+                    },
+                }
+            }
+        }
+    )
+
+    mount = manifest.entries["remote"]
+
+    assert isinstance(mount, S3Mount)
+    assert mount.mount_strategy.oidc_auth_role_arn == (
+        "arn:aws:iam::123456789012:role/modal-s3-reader"
+    )
 
 
 def test_modal_cloud_bucket_mount_strategy_builds_s3_config(
@@ -1342,7 +1474,9 @@ async def test_modal_resume_reconnects_deserialized_credentialless_external_moun
         sandbox_id="sb-existing",
     )
     client = modal_module.ModalSandboxClient()
-    restored = client.deserialize_session_state(client.serialize_session_state(state))
+    serialized = client.serialize_session_state(state)
+    assert "oidc_auth_role_arn" not in serialized["manifest"]["entries"]["remote"]["mount_strategy"]
+    restored = client.deserialize_session_state(serialized)
     session = await client.resume(restored)
 
     assert session._inner._sandbox is not None  # noqa: SLF001
@@ -1383,8 +1517,17 @@ async def test_modal_resume_reconnects_generically_parsed_credentialless_mount(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("auth_field", "auth_value"),
+    [
+        ("secret_name", "current-secret"),
+        ("oidc_auth_role_arn", "arn:aws:iam::123456789012:role/modal-s3-reader"),
+    ],
+)
 async def test_modal_resume_creates_fresh_sandbox_for_rebound_mount_authority(
     monkeypatch: pytest.MonkeyPatch,
+    auth_field: str,
+    auth_value: str,
 ) -> None:
     modal_module, create_calls, _registry_tags = _load_modal_module(monkeypatch)
     trusted_manifest = Manifest(
@@ -1393,7 +1536,7 @@ async def test_modal_resume_creates_fresh_sandbox_for_rebound_mount_authority(
             "remote": S3Mount(
                 bucket="bucket",
                 mount_strategy=modal_module.ModalCloudBucketMountStrategy(
-                    secret_name="current-secret"
+                    **{auth_field: auth_value}
                 ),
             )
         },
@@ -1406,7 +1549,8 @@ async def test_modal_resume_creates_fresh_sandbox_for_rebound_mount_authority(
     )
     client = modal_module.ModalSandboxClient()
     serialized = client.serialize_session_state(state)
-    assert "current-secret" not in repr(serialized)
+    assert auth_value not in repr(serialized)
+    assert "oidc_auth_role_arn" not in serialized["manifest"]["entries"]["remote"]["mount_strategy"]
     restored = client.deserialize_session_state(serialized)
     assert restored.mount_authority_redacted is True
     rebound = restored.rebind_persisted_mount_authority(
@@ -1426,7 +1570,11 @@ async def test_modal_resume_creates_fresh_sandbox_for_rebound_mount_authority(
     volumes = cast(dict[str, object], create_calls[0]["volumes"])
     assert volumes.keys() == {"/workspace/remote"}
     mount = cast(Any, volumes["/workspace/remote"])
-    assert mount.secret.name == "current-secret"
+    if auth_field == "secret_name":
+        assert mount.secret.name == auth_value
+    else:
+        assert mount.secret is None
+        assert mount.oidc_auth_role_arn == auth_value
 
 
 @pytest.mark.asyncio
