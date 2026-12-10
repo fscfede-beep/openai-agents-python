@@ -157,7 +157,7 @@ _CANONICAL_MOUNT_TYPES: tuple[tuple[type[Mount], str], ...] = (
 # from durable state as a unit.
 _OPAQUE_STRATEGY_AUTHORITY_FIELDS: dict[str, tuple[str, ...]] = {
     "docker_volume": ("driver_options",),
-    "modal_cloud_bucket": ("secret_name", "secret_environment_name"),
+    "modal_cloud_bucket": ("secret_name", "secret_environment_name", "oidc_auth_role_arn"),
 }
 
 # SDK-owned extension entry types are not necessarily imported when raw RunState is restored.
@@ -2006,6 +2006,9 @@ def _sanitize_raw_mount(
         _mark_error_data_redacted(error)
         _raise_data_redacted_error(error)
     strip_unknown_strategy_fields = serialized_strategy_fields is None
+    if strategy_type == "modal_cloud_bucket":
+        # Omit even an unset role so older readers keep credentialless mounts reconnectable.
+        redacted = strategy.pop("oidc_auth_role_arn", None) is not None or redacted
     if serialized_strategy_fields is not None:
         redacted = _strip_raw_configuration(strategy, serialized_strategy_fields) or redacted
     opaque_fields = _OPAQUE_STRATEGY_AUTHORITY_FIELDS.get(
